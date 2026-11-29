@@ -1,0 +1,164 @@
+name: Backend Continuous Deployment
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - starter/backend/**
+      - .github/workflows/backend-cd.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-cd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BACKEND_DIR: starter/backend
+  AWS_REGION: us-east-1
+  EKS_CLUSTER_NAME: cluster
+
+jobs:
+  lint:
+    name: Lint backend
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: starter/backend/Pipfile.lock
+
+      - name: Install Pipenv
+        run: python -m pip install pipenv==2025.0.4
+
+      - name: Install locked dependencies
+        working-directory: ${{ env.BACKEND_DIR }}
+        run: pipenv install --dev --deploy
+
+      - name: Run linter
+        working-directory: ${{ env.BACKEND_DIR }}
+        run: pipenv run lint
+
+  test:
+    name: Test backend
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: starter/backend/Pipfile.lock
+
+      - name: Install Pipenv
+        run: python -m pip install pipenv==2025.0.4
+
+      - name: Install locked dependencies
+        working-directory: ${{ env.BACKEND_DIR }}
+        run: pipenv install --dev --deploy
+
+      - name: Run tests
+        working-directory: ${{ env.BACKEND_DIR }}
+        run: pipenv run test
+
+  build-and-push:
+    name: Build and push backend image
+    runs-on: ubuntu-24.04
+    needs:
+      - lint
+      - test
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: starter/backend/Pipfile.lock
+
+      - name: Install Pipenv
+        run: python -m pip install pipenv==2025.0.4
+
+      - name: Install locked dependencies
+        working-directory: ${{ env.BACKEND_DIR }}
+        run: pipenv install --dev --deploy
+
+      - name: Confirm tests before image build
+        working-directory: ${{ env.BACKEND_DIR }}
+        run: pipenv run test
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image tagged with commit SHA
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          IMAGE="$ECR_REGISTRY/backend:$GITHUB_SHA"
+          docker build --tag "$IMAGE" "$BACKEND_DIR"
+          docker push "$IMAGE"
+
+  deploy:
+    name: Deploy backend to EKS
+    runs-on: ubuntu-24.04
+    needs: build-and-push
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.35.0
+
+      - name: Configure kubeconfig
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Apply manifests with the commit image
+        working-directory: ${{ env.BACKEND_DIR }}/k8s
+        run: |
+          IMAGE="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com/backend:${GITHUB_SHA}"
+          kustomize edit set image "backend=$IMAGE"
+          kustomize build . | kubectl apply -f -
+          kubectl rollout status deployment/backend --timeout=5m
+
+      - name: Report backend service URL
+        run: |
+          for attempt in $(seq 1 20); do
+            HOSTNAME="$(kubectl get service backend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+            if [ -n "$HOSTNAME" ]; then
+              echo "Backend API: http://$HOSTNAME/movies/" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Backend load balancer hostname was not assigned in time." >&2
+          exit 1
