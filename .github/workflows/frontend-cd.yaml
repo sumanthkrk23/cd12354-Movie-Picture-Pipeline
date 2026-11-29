@@ -159,6 +159,7 @@ jobs:
           for attempt in $(seq 1 20); do
             HOSTNAME="$(kubectl get service frontend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
             if [ -n "$HOSTNAME" ]; then
+              echo "Frontend LoadBalancer URL: http://$HOSTNAME"
               echo "Frontend: http://$HOSTNAME" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
