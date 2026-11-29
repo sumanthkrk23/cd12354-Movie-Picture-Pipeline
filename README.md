@@ -83,21 +83,22 @@ terraform output
 4. Click the account and go to `Security Credentials`
 5. Under `Access keys`  select `Create access key`
 6. Select `Application running outside AWS` and click `Next`, then `Create access key` to finish creating the keys
-7. On the last page, make sure to copy/paste these keys for storing in Github Secrets
+7. On the last page, copy the access key ID and secret access key. Store them as repository secrets in GitHub under **Settings → Secrets and variables → Actions**:
+   * `AWS_ACCESS_KEY_ID`
+   * `AWS_SECRET_ACCESS_KEY`
 ![image](https://user-images.githubusercontent.com/57732284/221991526-ec4af661-b200-48cd-9087-6f1b3b9820b3.png)
 
 ### Add Github Action user to Kubernetes
 
-Now that the cluster and all AWS resources have been created, you'll need to add the `github-action-user` IAM user ARN to the Kubernetes configuration that will allow that user to execute `kubectl` commands against the cluster.
+The Terraform configuration creates an EKS access entry and associates the `github-action-user` IAM user with the cluster administrator policy, so the workflows can run `kubectl` against the cluster. The older `setup/init.sh` helper is not needed when using this Terraform configuration.
 
-1. Run the `init.sh` helper script in the `setup` folder
+### Deploy the applications
 
-```bash
-cd setup
-./init.sh
-```
+The continuous deployment workflows run on pushes to `main` when their application files change. They can also be started manually from the **Actions** tab. Both workflows require the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` repository secrets above.
 
-2. The script will download a tool, add the IAM user ARN to the authentication configuration, indicate a `Done` status, then it'll remove the tool
+Deploy the backend first. Its workflow summary reports the load balancer URL for the API. Add that base URL as a repository secret named `REACT_APP_MOVIE_API_URL`, for example `http://<backend-load-balancer-hostname>`, then run the frontend deployment workflow. The frontend build embeds this URL and requests the movies from the backend.
+
+Both deployment workflows tag and push images using the commit SHA, then apply the Kubernetes manifests with that same image tag. They wait for the Kubernetes deployment rollout and report the application load balancer URL in the workflow summary.
 
 ## Dependencies
 

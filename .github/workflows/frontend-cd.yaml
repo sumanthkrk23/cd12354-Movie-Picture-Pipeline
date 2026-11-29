@@ -1,0 +1,168 @@
+name: Frontend Continuous Deployment
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - starter/frontend/**
+      - .github/workflows/frontend-cd.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-cd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FRONTEND_DIR: starter/frontend
+  AWS_REGION: us-east-1
+  EKS_CLUSTER_NAME: cluster
+
+jobs:
+  lint:
+    name: Lint frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: starter/frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: starter/frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: npm run lint
+
+  test:
+    name: Test frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: starter/frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: starter/frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: npm ci
+
+      - name: Run tests
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: CI=true npm test
+
+  build-and-push:
+    name: Build and push frontend image
+    runs-on: ubuntu-24.04
+    needs:
+      - lint
+      - test
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: starter/frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: starter/frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: npm ci
+
+      - name: Confirm tests before image build
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: CI=true npm test
+
+      - name: Check backend API URL secret
+        env:
+          REACT_APP_MOVIE_API_URL: ${{ secrets.REACT_APP_MOVIE_API_URL }}
+        run: |
+          if [ -z "$REACT_APP_MOVIE_API_URL" ]; then
+            echo "Set the REACT_APP_MOVIE_API_URL repository secret to the backend load balancer URL (for example, http://<hostname>)." >&2
+            exit 1
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image tagged with commit SHA
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          REACT_APP_MOVIE_API_URL: ${{ secrets.REACT_APP_MOVIE_API_URL }}
+        run: |
+          IMAGE="$ECR_REGISTRY/frontend:$GITHUB_SHA"
+          docker build \
+            --build-arg "REACT_APP_MOVIE_API_URL=$REACT_APP_MOVIE_API_URL" \
+            --tag "$IMAGE" \
+            "$FRONTEND_DIR"
+          docker push "$IMAGE"
+
+  deploy:
+    name: Deploy frontend to EKS
+    runs-on: ubuntu-24.04
+    needs: build-and-push
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.35.0
+
+      - name: Configure kubeconfig
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Apply manifests with the commit image
+        working-directory: ${{ env.FRONTEND_DIR }}/k8s
+        run: |
+          IMAGE="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.${AWS_REGION}.amazonaws.com/frontend:${GITHUB_SHA}"
+          kustomize edit set image "frontend=$IMAGE"
+          kustomize build . | kubectl apply -f -
+          kubectl rollout status deployment/frontend --timeout=5m
+
+      - name: Report frontend service URL
+        run: |
+          for attempt in $(seq 1 20); do
+            HOSTNAME="$(kubectl get service frontend -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')"
+            if [ -n "$HOSTNAME" ]; then
+              echo "Frontend: http://$HOSTNAME" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Frontend load balancer hostname was not assigned in time." >&2
+          exit 1
